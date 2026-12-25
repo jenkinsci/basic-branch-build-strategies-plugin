@@ -28,10 +28,13 @@ import edu.umd.cs.findbugs.annotations.NonNull;
 import hudson.Extension;
 import hudson.Util;
 import hudson.model.TaskListener;
+import hudson.util.FormValidation;
 import hudson.util.LogTaskListener;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 import jenkins.branch.BranchBuildStrategy;
 import jenkins.branch.BranchBuildStrategyDescriptor;
 import jenkins.scm.api.SCMHead;
@@ -42,7 +45,9 @@ import org.apache.commons.lang3.StringUtils;
 import org.jenkinsci.Symbol;
 import org.kohsuke.accmod.Restricted;
 import org.kohsuke.accmod.restrictions.DoNotUse;
+import org.kohsuke.accmod.restrictions.NoExternalUse;
 import org.kohsuke.stapler.DataBoundConstructor;
+import org.kohsuke.stapler.QueryParameter;
 
 /**
  * A {@link BranchBuildStrategy} that builds tags.
@@ -53,18 +58,37 @@ public class TagBuildStrategyImpl extends BranchBuildStrategy {
     private final long atLeastMillis;
     private final long atMostMillis;
 
+    // Older persisted configurations do not contain this field. XStream leaves it null when
+    // loading those configurations, so all runtime access must preserve the blank-filter behavior.
+    private final String tagNamePattern;
+
+    private transient Pattern compiledTagNamePattern;
+
     /**
      * Our constructor.
      *
      * @param atLeastDays the number of days old that the tag must be before it is considered for automatic build
      * @param atMostDays the number of days old that the tag must be after which it is no longer considered for automatic build.
      */
-    @DataBoundConstructor
     public TagBuildStrategyImpl(@CheckForNull String atLeastDays, @CheckForNull String atMostDays) {
+        this(atLeastDays, atMostDays, "");
+    }
+
+    /**
+     * Creates a tag build strategy with age and tag-name filtering.
+     *
+     * @param atLeastDays the number of days old that the tag must be before it is considered for automatic build
+     * @param atMostDays the number of days old that the tag must be after which it is no longer considered for automatic build
+     * @param tagNamePattern a Java regular expression that must match the complete tag name, or blank to disable filtering
+     */
+    @DataBoundConstructor
+    public TagBuildStrategyImpl(
+            @CheckForNull String atLeastDays, @CheckForNull String atMostDays, @CheckForNull String tagNamePattern) {
         this(
                 TimeUnit.DAYS,
                 Long.parseLong(StringUtils.defaultIfBlank(atLeastDays, "-1")),
-                Long.parseLong(StringUtils.defaultIfBlank(atMostDays, "-1")));
+                Long.parseLong(StringUtils.defaultIfBlank(atMostDays, "-1")),
+                tagNamePattern);
     }
 
     /**
@@ -77,8 +101,26 @@ public class TagBuildStrategyImpl extends BranchBuildStrategy {
      *                expressed in the supplied time units.
      */
     public TagBuildStrategyImpl(@NonNull TimeUnit unit, @CheckForNull Number atLeast, @CheckForNull Number atMost) {
+        this(unit, atLeast, atMost, "");
+    }
+
+    /**
+     * Constructor for testing.
+     *
+     * @param unit the time units
+     * @param atLeast {@code null} or {@code -1L} to disable filtering by minimum age
+     * @param atMost {@code null} or {@code -1L} to disable filtering by maximum age
+     * @param tagNamePattern a Java regular expression that must match the complete tag name, or blank to disable filtering
+     */
+    public TagBuildStrategyImpl(
+            @NonNull TimeUnit unit,
+            @CheckForNull Number atLeast,
+            @CheckForNull Number atMost,
+            @CheckForNull String tagNamePattern) {
         this.atLeastMillis = atLeast == null || atLeast.longValue() < 0L ? -1L : unit.toMillis(atLeast.longValue());
         this.atMostMillis = atMost == null || atMost.longValue() < 0L ? -1L : unit.toMillis(atMost.longValue());
+        this.tagNamePattern = StringUtils.defaultIfBlank(tagNamePattern, "");
+        this.compiledTagNamePattern = this.tagNamePattern.isEmpty() ? null : Pattern.compile(this.tagNamePattern);
     }
 
     @Restricted(DoNotUse.class) // stapler form binding only
@@ -99,6 +141,12 @@ public class TagBuildStrategyImpl extends BranchBuildStrategy {
 
     public long getAtMostMillis() {
         return atMostMillis;
+    }
+
+    @Restricted(DoNotUse.class) // stapler form binding only
+    @NonNull
+    public String getTagNamePattern() {
+        return getEffectiveTagNamePattern();
     }
 
     @CheckForNull
@@ -157,6 +205,10 @@ public class TagBuildStrategyImpl extends BranchBuildStrategy {
         if (!(head instanceof TagSCMHead)) {
             return false;
         }
+        if (!getEffectiveTagNamePattern().isEmpty()
+                && !getCompiledTagNamePattern().matcher(head.getName()).matches()) {
+            return false;
+        }
         if (atLeastMillis >= 0L || atMostMillis >= 0L) {
             if (atMostMillis >= 0L && atLeastMillis > atMostMillis) {
                 // stupid configuration that corresponds to never building anything, why did the user add it against
@@ -172,6 +224,19 @@ public class TagBuildStrategyImpl extends BranchBuildStrategy {
             }
         }
         return true;
+    }
+
+    private Pattern getCompiledTagNamePattern() {
+        String effectiveTagNamePattern = getEffectiveTagNamePattern();
+        if (compiledTagNamePattern == null && !effectiveTagNamePattern.isEmpty()) {
+            compiledTagNamePattern = Pattern.compile(effectiveTagNamePattern);
+        }
+        return compiledTagNamePattern;
+    }
+
+    @NonNull
+    private String getEffectiveTagNamePattern() {
+        return StringUtils.defaultString(tagNamePattern);
     }
 
     /**
@@ -191,7 +256,8 @@ public class TagBuildStrategyImpl extends BranchBuildStrategy {
         if (atLeastMillis != that.atLeastMillis) {
             return false;
         }
-        return atMostMillis == that.atMostMillis;
+        return atMostMillis == that.atMostMillis
+                && getEffectiveTagNamePattern().equals(that.getEffectiveTagNamePattern());
     }
 
     /**
@@ -201,6 +267,7 @@ public class TagBuildStrategyImpl extends BranchBuildStrategy {
     public int hashCode() {
         int result = (int) (atLeastMillis ^ (atLeastMillis >>> 32));
         result = 31 * result + (int) (atMostMillis ^ (atMostMillis >>> 32));
+        result = 31 * result + getEffectiveTagNamePattern().hashCode();
         return result;
     }
 
@@ -211,7 +278,8 @@ public class TagBuildStrategyImpl extends BranchBuildStrategy {
     public String toString() {
         return "TagBuildStrategyImpl{" + "atLeast="
                 + (atLeastMillis >= 0L ? Util.getTimeSpanString(atLeastMillis) : "n/a") + ", atMost="
-                + (atMostMillis >= 0L ? Util.getTimeSpanString(atMostMillis) : "n/a") + '}';
+                + (atMostMillis >= 0L ? Util.getTimeSpanString(atMostMillis) : "n/a") + ", tagNamePattern=/"
+                + getEffectiveTagNamePattern() + "/}";
     }
 
     /**
@@ -227,6 +295,25 @@ public class TagBuildStrategyImpl extends BranchBuildStrategy {
         @Override
         public String getDisplayName() {
             return Messages.TagBuildStrategyImpl_displayName();
+        }
+
+        /**
+         * Validates a tag-name regular expression.
+         *
+         * @param value the pattern to validate
+         * @return the validation result
+         */
+        @Restricted(NoExternalUse.class) // stapler
+        public FormValidation doCheckTagNamePattern(@QueryParameter String value) {
+            if (StringUtils.isBlank(value)) {
+                return FormValidation.ok();
+            }
+            try {
+                Pattern.compile(value);
+                return FormValidation.ok();
+            } catch (PatternSyntaxException e) {
+                return FormValidation.error(e.getMessage());
+            }
         }
     }
 }

@@ -29,4 +29,7 @@
   <f:entry field="atMostDays" title="${%Ignore tags older than}">
     <f:number default="7"/>
   </f:entry>
+  <f:entry field="tagNamePattern" title="${%Tag name regular expression}">
+    <f:textbox default=""/>
+  </f:entry>
 </j:jelly>
