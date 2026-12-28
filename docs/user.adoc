@@ -71,7 +71,7 @@ image::images/tags.png[]
 
 This strategy will build tags (also known as snapshots in some source control systems).
 
-There are two configuration option available:
+There are three configuration options available:
 
 Ignore tags newer than::
 The number of days since the tag was created before it is eligible for automatic building.
@@ -81,3 +81,8 @@ For some distributed source control systems, it may be possible to create the ta
 
 Ignore tags older than::
 The number of days since the tag was created after which it is no longer eligible for automatic building.
+
+Tag name regular expression::
+An optional Java regular expression that must match the complete tag name. Leave this field blank to accept all tag names.
+For example, `^release-\d+(?:\.\d+)*$` accepts `release-1.2.3` and rejects tags with additional suffixes.
+Invalid regular expressions are reported by the configuration form.
